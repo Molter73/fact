@@ -6,7 +6,8 @@
 #   "pymongo==4.18.2",
 #   "numpy",
 #   "joblib",
-#   "scikit-learn==1.9.1"
+#   "scikit-learn==1.9.1",
+#   "matplotlib"
 # ]
 # ///
 """Fit unsupervised anomaly detectors on a benign capture, score an evaluation
@@ -23,15 +24,21 @@ from collections import defaultdict
 from math import sqrt
 from pathlib import Path
 
-import joblib
-import numpy as np
-from sklearn.metrics import f1_score, roc_auc_score
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
-
 import capture
 import detectors
 import features
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+from sklearn.metrics import (
+    average_precision_score,
+    f1_score,
+    precision_recall_curve,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -230,6 +237,181 @@ def auc(eval_x, labels, excluded):
         print(f"  {separable:5.3f} {value:5.3f} {direction} {feature}")
 
 
+def colors_for(names):
+    cmap = plt.get_cmap("tab10")
+    return {name: cmap(i % 10) for i, name in enumerate(names)}
+
+
+def plot_roc(results, labels, excluded, out, dpi):
+    labels = np.asarray(labels, dtype=int)
+    kept = ~np.asarray(excluded, dtype=bool)
+    y = labels[kept]
+    attack = labels == 1
+    benign = (labels == 0) & kept
+    colors = colors_for(results)
+
+    fig, ax = plt.subplots(figsize=(7.5, 5.5))
+    xs = np.logspace(-4, 0, 100)
+    ax.plot(xs, xs, color="0.5", linestyle="--", linewidth=1, label="azar")
+    for name, result in results.items():
+        scores = np.asarray(result["scores"], dtype=float)
+        fpr, tpr, _ = roc_curve(y, scores[kept])
+        value = roc_auc_score(y, scores[kept])
+        flagged = scores >= result["threshold"]
+        op_fpr = float(flagged[benign].mean()) if benign.any() else 0.0
+        op_tpr = float(flagged[attack].mean()) if attack.any() else 0.0
+        ax.semilogx(
+            np.maximum(fpr, 1e-6),
+            tpr,
+            color=colors[name],
+            linewidth=1.8,
+            label=f"{name} (AUC {value:.3f})",
+        )
+        ax.scatter(
+            max(op_fpr, 1e-6),
+            op_tpr,
+            color=colors[name],
+            s=36,
+            zorder=5,
+            edgecolor="black",
+            linewidth=0.5,
+        )
+    ax.set_xlim(1e-4, 1)
+    ax.set_ylim(0, 1.01)
+    ax.set_xlabel("Tasa de falsos positivos (escala logarítmica)")
+    ax.set_ylabel("Tasa de positivos reales de filas de ataque (TPR)")
+    # ax.set_title("Curva ROC")
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(loc="upper left", frameon=False)
+    fig.tight_layout()
+    fig.savefig(out, dpi=dpi)
+    plt.close(fig)
+
+
+def plot_precision_recall(results, labels, excluded, out, dpi):
+    labels = np.asarray(labels, dtype=int)
+    kept = ~np.asarray(excluded, dtype=bool)
+    y = labels[kept]
+    attack = labels == 1
+    benign = (labels == 0) & kept
+    prevalence = float(y.mean()) if y.size else 0.0
+    colors = colors_for(results)
+
+    fig, ax = plt.subplots(figsize=(7.5, 5.5))
+    ax.axhline(
+        prevalence,
+        color="0.5",
+        linestyle="--",
+        linewidth=1,
+        label=f"prevalencia ({prevalence:.3f})",
+    )
+    for name, result in results.items():
+        scores = np.asarray(result["scores"], dtype=float)
+        precision, recall, _ = precision_recall_curve(y, scores[kept])
+        value = average_precision_score(y, scores[kept])
+        flagged = scores >= result["threshold"]
+        true_positive = int((flagged & attack).sum())
+        false_positive = int((flagged & benign).sum())
+        ax.plot(
+            recall,
+            precision,
+            color=colors[name],
+            linewidth=1.8,
+            label=f"{name} (AP {value:.3f})",
+        )
+        ax.scatter(
+            true_positive / max(1, int(attack.sum())),
+            true_positive / max(1, true_positive + false_positive),
+            color=colors[name],
+            s=36,
+            zorder=5,
+            edgecolor="black",
+            linewidth=0.5,
+        )
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1.02)
+    ax.set_xlabel("Tasa de positivos reales de filas de ataque")
+    ax.set_ylabel("Precisión")
+    # ax.set_title("Curva de precisión y tasa de positivos reales")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="upper right", frameon=False)
+    fig.tight_layout()
+    fig.savefig(out, dpi=dpi)
+    plt.close(fig)
+
+
+def plot_techniques(results, out, dpi):
+    names = list(results)
+    techniques = sorted(
+        {technique for result in results.values() for technique in result["stats"]},
+        key=lambda technique: (
+            -np.mean(
+                [
+                    result["stats"].get(technique, {}).get("detected", 0)
+                    / max(1, result["stats"].get(technique, {}).get("rounds", 0))
+                    for result in results.values()
+                ]
+            )
+        ),
+    )
+    matrix = np.zeros((len(techniques), len(names)))
+    for column, name in enumerate(names):
+        for row, technique in enumerate(techniques):
+            entry = results[name]["stats"].get(technique, {})
+            matrix[row, column] = entry.get("detected", 0) / max(
+                1, entry.get("rounds", 0)
+            )
+
+    fig, ax = plt.subplots(figsize=(9, 5.6))
+    image = ax.imshow(matrix, aspect="auto", cmap="viridis", vmin=0, vmax=1)
+    for column, name in enumerate(names):
+        for row, technique in enumerate(techniques):
+            entry = results[name]["stats"].get(technique, {})
+            detected = entry.get("detected", 0)
+            rounds = entry.get("rounds", 0)
+            color = "white" if matrix[row, column] < 0.6 else "black"
+            ax.text(
+                column,
+                row,
+                f"{detected}/{rounds}",
+                ha="center",
+                va="center",
+                color=color,
+                fontsize=9,
+            )
+    ax.set_xticks(range(len(names)), names)
+    ax.set_yticks(range(len(techniques)), techniques)
+    plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
+    # ax.set_title("Rondas de ataque detectadas por técnica")
+    colorbar = fig.colorbar(image, ax=ax, fraction=0.035, pad=0.02)
+    colorbar.set_label("Rondas detectadas / total de rondas")
+    fig.tight_layout()
+    fig.savefig(out, dpi=dpi)
+    plt.close(fig)
+
+
+def write_plots(results, labels, excluded, eval_name, plots_dir, dpi):
+    out = Path(plots_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    suffix = eval_name.removeprefix("attacks-")
+    plot_roc(
+        results,
+        labels,
+        excluded,
+        out / f"roc-{suffix}.png",
+        dpi,
+    )
+    plot_precision_recall(
+        results,
+        labels,
+        excluded,
+        out / f"precision-recall-{suffix}.png",
+        dpi,
+    )
+    plot_techniques(results, out / f"per-technique-recall-{suffix}.png", dpi)
+    print(f"\nfiguras escritas en {out}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -278,6 +460,18 @@ examples:
     )
     parser.add_argument(
         "--auc", action="store_true", help="print per-feature attack/benign AUC"
+    )
+    parser.add_argument(
+        "--plots-dir",
+        default=str(ROOT / "docs" / "model"),
+        help="write ROC, precision-recall and per-technique PNGs here "
+        "(default %(default)s)",
+    )
+    parser.add_argument(
+        "--plot-dpi", type=int, default=200, help="PNG resolution (default 200)"
+    )
+    parser.add_argument(
+        "--no-plots", action="store_true", help="skip figure generation"
     )
     parser.add_argument("--save", help="write the selected model to this path")
     args = parser.parse_args()
@@ -366,7 +560,7 @@ examples:
                 evaluation,
             )
 
-        tpr, _, _, eval_f1 = report_attack(
+        tpr, eval_fpr, stats, eval_f1 = report_attack(
             name,
             eval_scores,
             threshold,
@@ -382,15 +576,18 @@ examples:
             "tpr": tpr,
             "f1": eval_f1,
             "disguised_tpr": disguised_tpr,
+            "eval_fpr": eval_fpr,
             "calibrate_fpr": calibrate_fpr,
             "calibrate_ci": (cal_low, cal_high),
             "pipeline": pipeline,
             "threshold": threshold,
+            "scores": eval_scores,
+            "stats": stats,
         }
 
     print(
         f"\n{'model':14s} {'TPR':>6s} {'F1':>6s} {'dTPR':>6s} "
-        f"{'cal FPR':>8s} {'95% CI':>17s}"
+        f"{'eval FPR':>8s} {'cal FPR':>8s} {'95% CI':>17s}"
     )
     for name, result in results.items():
         disguised = (
@@ -401,7 +598,8 @@ examples:
         low, high = result["calibrate_ci"]
         print(
             f"{name:14s} {result['tpr']:6.3f} {result['f1']:6.3f} {disguised} "
-            f"{result['calibrate_fpr']:8.4f} {low:8.4f}-{high:<8.4f}"
+            f"{result['eval_fpr']:8.4f} {result['calibrate_fpr']:8.4f} "
+            f"{low:8.4f}-{high:<8.4f}"
         )
 
     if args.save:
@@ -426,6 +624,16 @@ examples:
         print(
             f"\nsaved {best} to {args.save} "
             f"(threshold {result['threshold']:.4f}, selected by TPR at the FPR budget)"
+        )
+
+    if not args.no_plots:
+        write_plots(
+            results,
+            labels,
+            excluded,
+            Path(args.eval).name,
+            args.plots_dir,
+            args.plot_dpi,
         )
 
 

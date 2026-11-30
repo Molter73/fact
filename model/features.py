@@ -36,7 +36,7 @@ AUTOSTART_DIRS = (
     "/etc/xdg/autostart/",
 )
 SSH_CONFIG_DIRS = ("/etc/ssh/", "/.ssh/")
-WRITE_OPS = {"Creation", "Rename", "Chmod", "Chown", "SetXattr", "RemoveXattr"}
+WRITE_OPS = {"Creation", "Open", "Rename", "Chmod", "Chown", "SetXattr", "RemoveXattr"}
 
 PACKAGE_MANAGERS = {
     "dnf",
@@ -251,7 +251,7 @@ def _paths(node):
         nodes = (node,)
     out = []
     for item in nodes:
-        path = item.get("filename") or item.get("host_file") or ""
+        path = item.get("host_file") or item.get("filename") or ""
         if path:
             out.append(INODE_SUFFIX.sub("", path))
     return list(dict.fromkeys(out))
